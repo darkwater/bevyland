@@ -1,109 +1,141 @@
+mod handlers;
+mod dispatch_utils;
+
 use std::sync::Arc;
 
 use bevy::prelude::*;
 use smithay::{
-    delegate_compositor,
-    reexports::wayland_server::{
-        Client, Display, ListeningSocket,
-        backend::{ClientData, ClientId, DisconnectReason},
-        protocol::wl_surface::WlSurface,
+    input::SeatState,
+    reexports::wayland_server::{Display, ListeningSocket},
+    wayland::{
+        compositor::{CompositorClientState, CompositorState},
+        shell::xdg::XdgShellState,
+        shm::ShmState,
     },
-    wayland::compositor::{CompositorClientState, CompositorHandler, CompositorState},
 };
 
 use crate::utils::{Comp, Singleton};
 
 pub struct WaylandPlugin;
 
-#[derive(Resource)]
-pub struct WaylandState {
-    compositor: CompositorState,
-    // xdg_shell: XdgShellState,
-}
-
 impl Plugin for WaylandPlugin {
     fn build(&self, app: &mut App) {
-        let display = Display::<WaylandState>::new().expect("Failed to create Wayland display");
+        let display = Display::<WorldDispatch>::new().expect("Failed to create Wayland display");
         let listener =
             ListeningSocket::bind_auto("wayland", 0..32).expect("Failed to bind Wayland socket");
 
         let state = WaylandState {
-            compositor: CompositorState::new::<WaylandState>(&display.handle()),
-            // xdg_shell: XdgShellState::new::<WorldDispatch>(&display.handle()),
+            compositor: CompositorState::new::<WorldDispatch>(&display.handle()),
+            seat: SeatState::new(),
+            shm: ShmState::new::<WorldDispatch>(&display.handle(), []),
+            xdg_shell: XdgShellState::new::<WorldDispatch>(&display.handle()),
         };
 
-        app.insert_resource(state)
-            .insert_resource(Singleton(listener))
-            .insert_resource(Singleton(display))
+        app.insert_resource(Singleton(display.handle()))
+            .insert_resource(WaylandResource { state, display, listener })
             .add_systems(First, pump_events);
     }
 }
 
-fn pump_events(
-    mut state: ResMut<WaylandState>,
-    listener: ResMut<Singleton<ListeningSocket>>,
-    mut display: ResMut<Singleton<Display<WaylandState>>>,
-    mut commands: Commands,
-) {
-    loop {
-        match listener.accept() {
-            Ok(Some(stream)) => {
-                match display
-                    .handle()
-                    .insert_client(stream, Arc::new(WaylandClientState::default()))
-                {
-                    Ok(client) => {
-                        commands.spawn(Comp(client));
+fn pump_events(world: &mut World) {
+    world.resource_scope(|world, mut wayland: Mut<WaylandResource>| {
+        let WaylandResource { state, display, listener } = &mut *wayland;
+
+        loop {
+            match listener.accept() {
+                Ok(Some(stream)) => {
+                    match display
+                        .handle()
+                        .insert_client(stream, Arc::new(WaylandClientState::default()))
+                    {
+                        Ok(client) => {
+                            world.spawn(Comp(client));
+                        }
+                        Err(error) => log::warn!("failed to initialize a Wayland client: {error}"),
                     }
-                    Err(error) => log::warn!("failed to initialize a Wayland client: {error}"),
                 }
-            }
-            Ok(None) => break,
-            Err(error) => {
-                warn!("failed to accept a Wayland client: {error}");
-                break;
-            }
-        };
-    }
+                Ok(None) => break,
+                Err(error) => {
+                    warn!("failed to accept a Wayland client: {error}");
+                    break;
+                }
+            };
+        }
 
-    if let Err(error) = display.dispatch_clients(&mut *state) {
-        warn!("failed to dispatch Wayland clients: {error}");
-    }
-    if let Err(error) = display.flush_clients() {
-        warn!("failed to flush Wayland clients: {error}");
-    }
+        if let Err(error) =
+            display.dispatch_clients(&mut unsafe { WorldDispatch::new(&mut *state, world) })
+        {
+            warn!("failed to dispatch Wayland clients: {error}");
+        }
+        if let Err(error) = display.flush_clients() {
+            warn!("failed to flush Wayland clients: {error}");
+        }
+    });
 }
 
-impl CompositorHandler for WaylandState {
-    fn compositor_state(&mut self) -> &mut CompositorState {
-        &mut self.compositor
-    }
-
-    fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
-        &client
-            .get_data::<WaylandClientState>()
-            .expect("all clients are initialized with WaylandClientState")
-            .compositor_state
-    }
-
-    fn commit(&mut self, surface: &WlSurface) {
-        debug!("Wayland surface committed: {surface:?}");
-    }
+#[derive(Resource)]
+pub struct WaylandResource {
+    pub state: WaylandState,
+    pub display: Display<WorldDispatch>,
+    pub listener: ListeningSocket,
 }
 
-delegate_compositor!(WaylandState);
+pub struct WaylandState {
+    compositor: CompositorState,
+    seat: SeatState<WorldDispatch>,
+    shm: ShmState,
+    xdg_shell: XdgShellState,
+}
 
 #[derive(Default)]
 struct WaylandClientState {
     compositor_state: CompositorClientState,
 }
 
-impl ClientData for WaylandClientState {
-    fn initialized(&self, client_id: ClientId) {
-        debug!("Wayland client initialized: {client_id:?}");
+mod erased {
+    pub struct ErasedStuff {
+        state: *mut super::WaylandState,
+        world: *mut bevy::prelude::World,
+    }
+    impl ErasedStuff {
+        pub unsafe fn new(
+            state: *mut super::WaylandState,
+            world: *mut bevy::prelude::World,
+        ) -> Self {
+            Self { state, world }
+        }
+        pub fn state_mut(&mut self) -> &mut super::WaylandState {
+            unsafe { &mut *self.state }
+        }
+        pub fn world_mut(&mut self) -> &mut bevy::prelude::World {
+            unsafe { &mut *self.world }
+        }
+        pub fn state(&self) -> &super::WaylandState {
+            unsafe { &*self.state }
+        }
+    }
+}
+
+pub struct WorldDispatch {
+    erased: erased::ErasedStuff,
+}
+
+impl WorldDispatch {
+    unsafe fn new(state: *mut WaylandState, world: *mut bevy::prelude::World) -> Self {
+        Self {
+            erased: unsafe { erased::ErasedStuff::new(state, world) },
+        }
     }
 
-    fn disconnected(&self, client_id: ClientId, reason: DisconnectReason) {
-        debug!("Wayland client disconnected: {client_id:?} ({reason:?})");
+    fn state_mut(&mut self) -> &mut WaylandState {
+        self.erased.state_mut()
+    }
+
+    fn world_mut(&mut self) -> &mut bevy::prelude::World {
+        self.erased.world_mut()
+    }
+
+    fn state(&self) -> &WaylandState {
+        self.erased.state()
     }
 }

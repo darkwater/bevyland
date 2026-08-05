@@ -1,7 +1,9 @@
 use bevy::prelude::*;
 
-#[derive(Resource, Deref, DerefMut)]
-pub struct Singleton<T>(pub T);
-
-#[derive(Component, Deref, DerefMut)]
+#[derive(Component, Deref, DerefMut, Reflect)]
+#[reflect(Component)]
 pub struct Comp<T>(pub T);
+
+#[derive(Resource, Deref, DerefMut, Reflect)]
+#[reflect(Resource)]
+pub struct Singleton<T>(pub T);
